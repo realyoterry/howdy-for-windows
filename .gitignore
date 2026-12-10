@@ -1,0 +1,73 @@
+# Build output
+build/
+build-*/
+out/
+bin/
+obj/
+stage/
+dist/
+cmake-build-*/
+CMakeUserPresets.json
+CMakeCache.txt
+CMakeFiles/
+*.cmake
+!CMakeLists.txt
+!cmake/*.cmake
+
+# Visual Studio / VS Code / CLion
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.sdf
+*.opensdf
+*.VC.db
+*.VC.opendb
+*.ipch
+*.pdb
+*.ilk
+*.obj
+*.o
+*.lib
+*.exp
+*.pch
+*.res
+*.tlog
+*.log
+
+# Rust / Cargo (in case a contributor adds a Rust component)
+target/
+Cargo.lock.bak
+**/*.rs.bk
+
+# Third-party downloads (fetched by scripts/fetch-ort.ps1)
+third_party/onnxruntime/
+third_party/*.zip
+
+# Model weights (fetched by scripts/fetch-models.ps1; never commit)
+*.onnx
+*.onnx.download
+*.pt
+*.pth
+models/*
+!models/models.json
+
+# Local user config, enrollment data and test files - NEVER commit these
+config.ini
+*.rec
+entropy.bin
+users/
+logs/
+*.dat
+*.dmp
+local/
+scratch/
+test-media/
+*.mp4
+*.mkv
+*.avi
+.env
+
+# Repository metadata copied into a workspace must not be committed as source.
+/_.git/
