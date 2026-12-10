@@ -16,6 +16,8 @@ setlocal EnableExtensions
 set "CLSID={E9F4D31C-5C94-41BF-8EDB-F64E8FC6EE15}"
 set "CPKEY=Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\%CLSID%"
 set "WINDRIVE=%~1"
+set "SW_LOADED="
+set "SYS_LOADED="
 
 if defined WINDRIVE goto :offline
 if /i "%SystemDrive%"=="X:" goto :offline
@@ -24,10 +26,18 @@ goto :offline
 
 :online
 echo [Howdy] Online mode (running Windows / Safe Mode).
-reg add "HKLM\SOFTWARE\HowdyForWindows" /v Disabled /t REG_DWORD /d 1 /f /reg:64
-reg delete "HKLM\SOFTWARE\%CPKEY%" /f /reg:64
-sc stop HowdyForWindows
-sc config HowdyForWindows start= disabled
+reg add "HKLM\SOFTWARE\HowdyForWindows" /v Disabled /t REG_DWORD /d 1 /f /reg:64 || goto :onlinefail
+reg query "HKLM\SOFTWARE\%CPKEY%" /reg:64 >nul 2>nul
+if not errorlevel 1 (
+  reg delete "HKLM\SOFTWARE\%CPKEY%" /f /reg:64
+  if errorlevel 1 goto :onlinefail
+)
+sc query HowdyForWindows >nul 2>nul
+if not errorlevel 1 (
+  sc stop HowdyForWindows >nul 2>nul
+  sc config HowdyForWindows start= disabled >nul
+  if errorlevel 1 goto :onlinefail
+)
 echo.
 echo [Howdy] Done. Lock or restart: only the normal sign-in options remain.
 goto :end
@@ -44,18 +54,64 @@ if not defined WINDRIVE (
 )
 echo [Howdy] Offline mode: editing Windows on %WINDRIVE%
 reg load HKLM\HOWDY_SW "%WINDRIVE%\Windows\System32\config\SOFTWARE" || goto :loadfail
-reg delete "HKLM\HOWDY_SW\%CPKEY%" /f
-reg add "HKLM\HOWDY_SW\HowdyForWindows" /v Disabled /t REG_DWORD /d 1 /f
-reg unload HKLM\HOWDY_SW
+set "SW_LOADED=1"
+reg query "HKLM\HOWDY_SW\%CPKEY%" >nul 2>nul
+if not errorlevel 1 (
+  reg delete "HKLM\HOWDY_SW\%CPKEY%" /f
+  if errorlevel 1 goto :offlinefail
+)
+reg add "HKLM\HOWDY_SW\HowdyForWindows" /v Disabled /t REG_DWORD /d 1 /f || goto :offlinefail
+reg unload HKLM\HOWDY_SW || goto :unloadfail
+set "SW_LOADED="
 reg load HKLM\HOWDY_SYS "%WINDRIVE%\Windows\System32\config\SYSTEM" || goto :loadfail
-reg add "HKLM\HOWDY_SYS\ControlSet001\Services\HowdyForWindows" /v Start /t REG_DWORD /d 4 /f
-reg unload HKLM\HOWDY_SYS
+set "SYS_LOADED=1"
+set "CURRENT="
+for /f "tokens=3" %%V in ('reg query HKLM\HOWDY_SYS\Select /v Current 2^>nul') do set "CURRENT=%%V"
+if not defined CURRENT goto :controlfail
+set /a CURRENT_DEC=%CURRENT%
+if errorlevel 1 goto :controlfail
+set "CURRENT_PAD=000%CURRENT_DEC%"
+set "CURRENT_PAD=%CURRENT_PAD:~-3%"
+reg query "HKLM\HOWDY_SYS\ControlSet%CURRENT_PAD%\Services\HowdyForWindows" >nul 2>nul
+if errorlevel 1 (
+  reg unload HKLM\HOWDY_SYS || goto :unloadfail
+  set "SYS_LOADED="
+  echo [Howdy] The provider was disabled. No Howdy service is registered in the active control set.
+  goto :end
+)
+reg add "HKLM\HOWDY_SYS\ControlSet%CURRENT_PAD%\Services\HowdyForWindows" /v Start /t REG_DWORD /d 4 /f || goto :offlinefail
+reg unload HKLM\HOWDY_SYS || goto :unloadfail
+set "SYS_LOADED="
 echo.
 echo [Howdy] Done. Close this window and restart the PC ("Continue" to Windows).
+goto :end
+
+:controlfail
+reg unload HKLM\HOWDY_SYS || goto :unloadfail
+set "SYS_LOADED="
+echo [Howdy] Could not determine the active Windows control set. No service startup setting was changed.
 goto :end
 
 :loadfail
 echo [Howdy] Could not load the registry hive. If the drive is BitLocker-locked, unlock it first:
 echo          manage-bde -unlock %WINDRIVE% -RecoveryPassword ^<your-recovery-key^>
+goto :cleanup
+
+:offlinefail
+echo [Howdy] An offline registry update failed. Some settings may still need manual recovery.
+goto :cleanup
+
+:unloadfail
+echo [Howdy] Could not unload a registry hive. Close this window only after checking the mount state.
+
+:cleanup
+if defined SYS_LOADED reg unload HKLM\HOWDY_SYS 2>nul
+if defined SW_LOADED reg unload HKLM\HOWDY_SW 2>nul
+goto :end
+
+:onlinefail
+echo [Howdy] One or more online disable operations failed. Check the registry and service state.
+goto :end
+
 :end
 endlocal

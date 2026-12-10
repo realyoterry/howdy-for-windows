@@ -19,6 +19,7 @@ AuthResult Authenticator::run(const AuthContext& ctx, const std::function<void(S
                               const std::function<bool()>& cancelled) {
   AuthResult res;
   const Config cfg = Config::load(win::ConfigPath());
+  if (ctx.scenario != 1 && ctx.scenario != 2) { res.status = Status::NotAllowed; return res; }
   const bool unlock = ctx.scenario == 2;
   if ((unlock && !cfg.unlock_enabled) || (!unlock && !cfg.logon_enabled)) { res.status = Status::Disabled; return res; }
 
@@ -27,17 +28,20 @@ AuthResult Authenticator::run(const AuthContext& ctx, const std::function<void(S
     if (GetTickCount64() < lockoutUntil_) { res.status = Status::RateLimited; return res; }
   }
 
-  // Only ever scan while the session is locked or nobody is signed in.
+  // Bind the requested credential-provider scenario to a confirmed session state and identity.
   SessionInfo si;
-  if (!QuerySession(ctx.sessionId, si) || !(si.locked || si.user.empty())) {
-    HLOG_WARN("auth refused: session %lu is neither locked nor at sign-in", ctx.sessionId);
+  const bool sessionAllowed =
+      QuerySession(ctx.sessionId, si) && si.userKnown && si.domainKnown &&
+      (unlock ? (si.locked && !si.user.empty() && !si.domain.empty()) : si.user.empty());
+  if (!sessionAllowed) {
+    HLOG_WARN("auth refused: session %lu does not match the requested sign-in scenario", ctx.sessionId);
     res.status = Status::NotAllowed;
     return res;
   }
 
   std::vector<UserRecord> cand;
   for (auto& r : store_.loadAll()) {
-    bool mine = si.user.empty() || (win::PathEqualsNoCase(r.user, si.user) && win::PathEqualsNoCase(r.domain, si.domain));
+    bool mine = !unlock || (win::PathEqualsNoCase(r.user, si.user) && win::PathEqualsNoCase(r.domain, si.domain));
     if (mine && !r.templates.empty()) cand.push_back(std::move(r));
   }
   if (cand.empty()) { res.status = Status::NoEnrollment; return res; }
@@ -67,6 +71,11 @@ AuthResult Authenticator::run(const AuthContext& ctx, const std::function<void(S
   MotionLiveness motion;
   int matchRun = 0, lastUser = -1, modelRun = 0;
   bool gotFrame = false, sawFace = false, matchedNotLive = false;
+  auto resetTracking = [&] {
+    motion.reset();
+    matchRun = modelRun = 0;
+    lastUser = -1;
+  };
 
   while (GetTickCount64() - t0 < ULONGLONG(cfg.timeout_ms)) {
     if (cancelled()) { res.status = Status::Cancelled; return res; }
@@ -78,24 +87,17 @@ AuthResult Authenticator::run(const AuthContext& ctx, const std::function<void(S
     gotFrame = true;
 
     if (meanLuma(frame) < float(cfg.min_luma)) {
-      motion.reset(); matchRun = modelRun = 0;
+      resetTracking();
       if (GetTickCount64() - t0 > 1500) { send(Status::LowLight); lastBad = Status::LowLight; }  // sensors need ~1 s to expose
       continue;
     }
     Box face;
-    if (!models->largestFace(frame, face)) { motion.reset(); matchRun = modelRun = 0; continue; }
+    if (!models->largestFace(frame, face)) { resetTracking(); continue; }
     sawFace = true;
-    if (face.w() < float(cfg.min_face_px)) { send(Status::TooFar); lastBad = Status::TooFar; matchRun = 0; continue; }
-
-    motion.add(face.lm);
-    if (NeedsModel(cfg)) {
-      float real = 0;
-      if (models->live.realScore(frame, face, real) && real >= cfg.liveness_threshold) ++modelRun;
-      else { modelRun = 0; send(Status::SpoofSuspected); lastBad = Status::SpoofSuspected; }
-    }
+    if (face.w() < float(cfg.min_face_px)) { resetTracking(); send(Status::TooFar); lastBad = Status::TooFar; continue; }
 
     std::vector<float> emb;
-    if (!models->emb.embed(frame, face, emb)) continue;
+    if (!models->emb.embed(frame, face, emb)) { resetTracking(); continue; }
     int bestUser = -1;
     float bestScore = -1.f;
     for (size_t u = 0; u < cand.size(); ++u)
@@ -105,12 +107,20 @@ AuthResult Authenticator::run(const AuthContext& ctx, const std::function<void(S
       }
 
     if (bestScore >= cfg.threshold) {
-      matchRun = (bestUser == lastUser) ? matchRun + 1 : 1;
+      if (bestUser != lastUser) resetTracking();
       lastUser = bestUser;
+      ++matchRun;
     } else {
-      matchRun = 0; lastUser = -1;
+      resetTracking();
       send(Status::NotRecognized); lastBad = Status::NotRecognized;
       continue;
+    }
+
+    motion.add(face.lm);
+    if (NeedsModel(cfg)) {
+      float real = 0;
+      if (models->live.realScore(frame, face, real) && real >= cfg.liveness_threshold) ++modelRun;
+      else { modelRun = 0; send(Status::SpoofSuspected); lastBad = Status::SpoofSuspected; }
     }
 
     const bool liveOk = (!NeedsMotion(cfg) || motion.passed(cfg.motion_min)) &&

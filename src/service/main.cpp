@@ -4,8 +4,11 @@
 #include <wtsapi32.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cwchar>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -22,15 +25,40 @@ namespace {
 constexpr wchar_t kServiceName[] = L"HowdyForWindows";
 SERVICE_STATUS_HANDLE g_ssh = nullptr;
 SERVICE_STATUS g_ss{};
+std::mutex g_statusMutex;
 HANDLE g_stop = nullptr;
 Store g_store;
 ModelHost g_host;
 std::atomic<int> g_active{0};
+std::mutex g_workerMutex;
+std::condition_variable g_workerCv;
+int g_workerCount = 0;
+bool g_stopping = false;
+
+bool ReserveWorker() {
+  std::lock_guard<std::mutex> lk(g_workerMutex);
+  if (g_stopping) return false;
+  ++g_workerCount;
+  return true;
+}
+
+void ReleaseWorker() {
+  {
+    std::lock_guard<std::mutex> lk(g_workerMutex);
+    --g_workerCount;
+  }
+  g_workerCv.notify_all();
+}
 
 void SetState(DWORD state, DWORD wait = 0) {
+  std::lock_guard<std::mutex> lk(g_statusMutex);
   g_ss.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
   g_ss.dwCurrentState = state;
-  g_ss.dwControlsAccepted = state == SERVICE_START_PENDING ? 0 : (SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE);
+  if (state == SERVICE_START_PENDING || state == SERVICE_STOP_PENDING) ++g_ss.dwCheckPoint;
+  else g_ss.dwCheckPoint = 0;
+  g_ss.dwControlsAccepted = state == SERVICE_RUNNING
+                                ? (SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE)
+                                : 0;
   g_ss.dwWaitHint = wait;
   if (g_ssh) SetServiceStatus(g_ssh, &g_ss);
 }
@@ -59,13 +87,21 @@ void HandleAuthConnection(HANDLE h, Authenticator& auth) {
   try {
     proto::Reader r(m.payload.data(), m.payload.size());
     if (m.type == proto::Type::AuthRequest) {
+      uint32_t scenario = r.u32();
+      uint32_t reserved = r.u32();
+      if ((scenario != 1 && scenario != 2) || reserved != 0 || r.remaining() != 0) {
+        proto::Writer w;
+        w.u32(uint32_t(proto::Status::NotAllowed));
+        pipe::WriteMessageAndWaitForAcknowledgement(h, proto::Type::AuthFailure, w.buf, 1000, g_stop);
+        return;
+      }
       AuthContext ctx;
       ctx.sessionId = sid;
-      ctx.scenario = int(r.u32());
+      ctx.scenario = int(scenario);
       auto notify = [&](proto::Status s) {
         proto::Writer w;
         w.u32(uint32_t(s));
-        pipe::WriteMessage(h, proto::Type::AuthStatus, w.buf, 1000);
+        pipe::WriteMessageAndWaitForAcknowledgement(h, proto::Type::AuthStatus, w.buf, 1000, g_stop);
       };
       auto cancelled = [&] { return pipe::PeerGone(h) || WaitForSingleObject(g_stop, 0) == WAIT_OBJECT_0; };
       AuthResult res = auth.run(ctx, notify, cancelled);
@@ -74,10 +110,10 @@ void HandleAuthConnection(HANDLE h, Authenticator& auth) {
         w.wstr(res.domain);
         w.wstr(res.user);
         w.wstr(res.password);  // the only place a password crosses a process boundary (SYSTEM-only pipe)
-        pipe::WriteMessage(h, proto::Type::AuthSuccess, w.buf, 2000);
+        pipe::WriteMessageAndWaitForAcknowledgement(h, proto::Type::AuthSuccess, w.buf, 2000, g_stop);
       } else {
         w.u32(uint32_t(res.status));
-        pipe::WriteMessage(h, proto::Type::AuthFailure, w.buf, 2000);
+        pipe::WriteMessageAndWaitForAcknowledgement(h, proto::Type::AuthFailure, w.buf, 2000, g_stop);
       }
       // `w`, `res.password` are zeroed by their allocators when they go out of scope.
     } else if (m.type == proto::Type::CredentialRejected) {
@@ -104,29 +140,74 @@ void ServePipe(const wchar_t* name, const wchar_t* sddl, bool isAuth, Authentica
     }
     first = false;
     if (!pipe::WaitForClient(h, g_stop)) { CloseHandle(h); continue; }
-    if (g_active.fetch_add(1) >= 4) { g_active.fetch_sub(1); DisconnectNamedPipe(h); CloseHandle(h); continue; }
-    std::thread([h, isAuth, auth] {
-      if (isAuth) {
-        HandleAuthConnection(h, *auth);
-      } else {
-        proto::Message m;
-        if (pipe::ReadMessage(h, m, 5000, g_stop)) HandleAdminRequest(h, m, g_store);
-      }
-      FlushFileBuffers(h);
+    if (g_active.fetch_add(1) >= 4) {
+      g_active.fetch_sub(1);
+      DisconnectNamedPipe(h);
+      CloseHandle(h);
+      continue;
+    }
+    if (!ReserveWorker()) {
+      g_active.fetch_sub(1);
+      DisconnectNamedPipe(h);
+      CloseHandle(h);
+      continue;
+    }
+    try {
+      std::thread([h, isAuth, auth] {
+        try {
+          if (isAuth) {
+            HandleAuthConnection(h, *auth);
+          } else {
+            proto::Message m;
+            if (pipe::ReadMessage(h, m, 5000, g_stop)) {
+              HandleAdminRequest(h, m, g_store);
+              pipe::WaitForAcknowledgement(h, 5000, g_stop);
+            }
+          }
+        } catch (const std::exception& e) {
+          HLOG_ERROR("pipe worker failed: %s", e.what());
+        } catch (...) {
+          HLOG_ERROR("pipe worker failed with an unknown exception");
+        }
+        DisconnectNamedPipe(h);
+        CloseHandle(h);
+        g_active.fetch_sub(1);
+        ReleaseWorker();
+      }).detach();
+    } catch (const std::exception& e) {
+      HLOG_ERROR("cannot start pipe worker: %s", e.what());
       DisconnectNamedPipe(h);
       CloseHandle(h);
       g_active.fetch_sub(1);
-    }).detach();
+      ReleaseWorker();
+    }
   }
 }
 
 void OnLock() {
-  Config cfg = Config::load(win::ConfigPath());
-  if (!cfg.unlock_enabled) return;
-  std::thread([cfg] {  // warm the models so the first scan is fast; the camera stays closed
-    std::string err;
-    g_host.acquire(cfg, err);
-  }).detach();
+  bool reserved = false;
+  try {
+    Config cfg = Config::load(win::ConfigPath());
+    if (!cfg.unlock_enabled || !(reserved = ReserveWorker())) return;
+    std::thread([cfg] {
+      try {
+        std::string err;
+        g_host.acquire(cfg, err);
+      } catch (const std::exception& e) {
+        HLOG_ERROR("model warm-up failed: %s", e.what());
+      } catch (...) {
+        HLOG_ERROR("model warm-up failed with an unknown exception");
+      }
+      ReleaseWorker();
+    }).detach();
+    reserved = false;
+  } catch (const std::exception& e) {
+    HLOG_ERROR("cannot start model warm-up: %s", e.what());
+    if (reserved) ReleaseWorker();
+  } catch (...) {
+    HLOG_ERROR("cannot start model warm-up due to an unknown error");
+    if (reserved) ReleaseWorker();
+  }
 }
 
 int RunService(bool console) {
@@ -135,18 +216,55 @@ int RunService(bool console) {
   std::string err;
   if (!g_store.init(err)) { HLOG_ERROR("store init failed: %s", err.c_str()); return 1; }
   Authenticator auth(g_host, g_store);
-  std::thread authT(ServePipe, proto::kAuthPipeName, proto::kAuthPipeSddl, true, &auth);
-  std::thread adminT(ServePipe, proto::kAdminPipeName, proto::kAdminPipeSddl, false, nullptr);
-  std::thread janitor([] {
-    while (WaitForSingleObject(g_stop, 5000) == WAIT_TIMEOUT) g_host.releaseIfIdle(30000);
-  });
+  std::thread authT, adminT, janitor;
+  try {
+    authT = std::thread(ServePipe, proto::kAuthPipeName, proto::kAuthPipeSddl, true, &auth);
+    adminT = std::thread(ServePipe, proto::kAdminPipeName, proto::kAdminPipeSddl, false, nullptr);
+    janitor = std::thread([] {
+      while (WaitForSingleObject(g_stop, 5000) == WAIT_TIMEOUT) g_host.releaseIfIdle(30000);
+    });
+  } catch (const std::exception& e) {
+    HLOG_ERROR("cannot start service workers: %s", e.what());
+    {
+      std::lock_guard<std::mutex> lk(g_workerMutex);
+      g_stopping = true;
+    }
+    SetEvent(g_stop);
+    if (authT.joinable()) authT.join();
+    if (adminT.joinable()) adminT.join();
+    if (janitor.joinable()) janitor.join();
+    std::unique_lock<std::mutex> lk(g_workerMutex);
+    g_workerCv.wait(lk, [] { return g_workerCount == 0; });
+    return 1;
+  } catch (...) {
+    HLOG_ERROR("cannot start service workers due to an unknown error");
+    {
+      std::lock_guard<std::mutex> lk(g_workerMutex);
+      g_stopping = true;
+    }
+    SetEvent(g_stop);
+    if (authT.joinable()) authT.join();
+    if (adminT.joinable()) adminT.join();
+    if (janitor.joinable()) janitor.join();
+    std::unique_lock<std::mutex> lk(g_workerMutex);
+    g_workerCv.wait(lk, [] { return g_workerCount == 0; });
+    return 1;
+  }
   if (!console) SetState(SERVICE_RUNNING);
   WaitForSingleObject(g_stop, INFINITE);
+  {
+    std::lock_guard<std::mutex> lk(g_workerMutex);
+    g_stopping = true;
+  }
   HLOG_INFO("howdy_service stopping");
   authT.join();
   adminT.join();
   janitor.join();
-  for (int i = 0; i < 50 && g_active > 0; ++i) Sleep(100);
+  std::unique_lock<std::mutex> lk(g_workerMutex);
+  while (g_workerCount != 0) {
+    g_workerCv.wait_for(lk, std::chrono::seconds(1));
+    if (!console && g_workerCount != 0) SetState(SERVICE_STOP_PENDING, 10000);
+  }
   return 0;
 }
 
@@ -155,6 +273,10 @@ DWORD WINAPI CtrlHandler(DWORD ctrl, DWORD evt, LPVOID, LPVOID) {
     case SERVICE_CONTROL_STOP:
     case SERVICE_CONTROL_SHUTDOWN:
       SetState(SERVICE_STOP_PENDING, 10000);
+      {
+        std::lock_guard<std::mutex> lk(g_workerMutex);
+        g_stopping = true;
+      }
       SetEvent(g_stop);
       return NO_ERROR;
     case SERVICE_CONTROL_SESSIONCHANGE:
@@ -182,14 +304,22 @@ BOOL WINAPI ConsoleCtrl(DWORD) { SetEvent(g_stop); return TRUE; }
 
 int wmain(int argc, wchar_t** argv) {
   g_stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (!g_stop) {
+    fwprintf(stderr, L"Could not create service stop event (error %lu).\n", GetLastError());
+    return 1;
+  }
   if (argc > 1 && wcscmp(argv[1], L"--console") == 0) {
     SetConsoleCtrlHandler(ConsoleCtrl, TRUE);
-    return RunService(true);
+    int rc = RunService(true);
+    CloseHandle(g_stop);
+    return rc;
   }
   SERVICE_TABLE_ENTRYW table[] = {{const_cast<LPWSTR>(kServiceName), ServiceMain}, {nullptr, nullptr}};
   if (!StartServiceCtrlDispatcherW(table)) {
     fwprintf(stderr, L"howdy_service must be started by the Service Control Manager (or run with --console).\n");
+    CloseHandle(g_stop);
     return 1;
   }
+  CloseHandle(g_stop);
   return 0;
 }

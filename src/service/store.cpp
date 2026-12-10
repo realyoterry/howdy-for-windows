@@ -55,7 +55,19 @@ bool Store::init(std::string& err) {
   // Install-specific entropy: SYSTEM-only file, created once.
   auto ent = root / L"entropy.bin";
   SecureBytes raw;
-  if (!ReadWholeFile(ent.wstring(), raw) || raw.size() != 32) {
+  auto readEntropy = [&] { return ReadWholeFile(ent.wstring(), raw) && raw.size() == 32; };
+  DWORD attr = GetFileAttributesW(ent.c_str());
+  if (attr != INVALID_FILE_ATTRIBUTES) {
+    if (!readEntropy()) {
+      err = "existing entropy file is unreadable or corrupt; refusing to replace it";
+      return false;
+    }
+  } else {
+    DWORD attrError = GetLastError();
+    if (attrError != ERROR_FILE_NOT_FOUND && attrError != ERROR_PATH_NOT_FOUND) {
+      err = "cannot inspect entropy file";
+      return false;
+    }
     raw.assign(32, 0);
     if (!win::RandomBytes(raw.data(), raw.size())) { err = "RNG failed"; return false; }
     PSECURITY_DESCRIPTOR sd = nullptr;
@@ -64,13 +76,26 @@ bool Store::init(std::string& err) {
       return false;
     }
     SECURITY_ATTRIBUTES sa{sizeof sa, sd, FALSE};
-    HANDLE h = CreateFileW(ent.c_str(), GENERIC_WRITE, 0, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE h = CreateFileW(ent.c_str(), GENERIC_WRITE, 0, &sa, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     LocalFree(sd);
-    if (h == INVALID_HANDLE_VALUE) { err = "cannot create entropy file"; return false; }
-    DWORD w = 0;
-    bool ok = WriteFile(h, raw.data(), DWORD(raw.size()), &w, nullptr) && w == raw.size();
-    CloseHandle(h);
-    if (!ok) { err = "cannot write entropy file"; return false; }
+    if (h == INVALID_HANDLE_VALUE) {
+      DWORD createError = GetLastError();
+      if ((createError == ERROR_FILE_EXISTS || createError == ERROR_ALREADY_EXISTS) && readEntropy()) {
+        // Another service start created the entropy file first.
+      } else {
+        err = "cannot create a valid entropy file";
+        return false;
+      }
+    } else {
+      DWORD w = 0;
+      bool ok = WriteFile(h, raw.data(), DWORD(raw.size()), &w, nullptr) && w == DWORD(raw.size()) && FlushFileBuffers(h);
+      CloseHandle(h);
+      if (!ok) {
+        DeleteFileW(ent.c_str());
+        err = "cannot write entropy file";
+        return false;
+      }
+    }
   }
   const char* tag = "HowdyForWindows.v1";
   entropy_.assign(raw.begin(), raw.end());

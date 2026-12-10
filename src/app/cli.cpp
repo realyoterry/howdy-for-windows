@@ -55,20 +55,54 @@ std::wstring UserArg(int argc, wchar_t** argv) {
 }
 
 bool ReadPassword(SecureWString& out) {
-  HANDLE in = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-  if (in == INVALID_HANDLE_VALUE) return false;
-  DWORD mode = 0;
-  GetConsoleMode(in, &mode);
-  SetConsoleMode(in, mode & ~ENABLE_ECHO_INPUT);
   std::vector<wchar_t, ZeroAllocator<wchar_t>> buf(257, 0);
+  HANDLE in = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+  if (in == INVALID_HANDLE_VALUE) {
+    wprintf(L"\nCannot open console input (error %lu).\n", GetLastError());
+    return false;
+  }
+  DWORD mode = 0;
+  if (!GetConsoleMode(in, &mode)) {
+    DWORD error = GetLastError();
+    CloseHandle(in);
+    wprintf(L"\nCannot read console mode (error %lu); password input cancelled.\n", error);
+    return false;
+  }
+  if (!SetConsoleMode(in, mode & ~ENABLE_ECHO_INPUT)) {
+    DWORD error = GetLastError();
+    CloseHandle(in);
+    wprintf(L"\nCannot disable password echo (error %lu); password input cancelled.\n", error);
+    return false;
+  }
   DWORD n = 0;
   BOOL ok = ReadConsoleW(in, buf.data(), 256, &n, nullptr);
-  SetConsoleMode(in, mode);
-  CloseHandle(in);
+  DWORD readError = ok ? ERROR_SUCCESS : GetLastError();
+  BOOL restored = SetConsoleMode(in, mode);
+  DWORD restoreError = restored ? ERROR_SUCCESS : GetLastError();
+  BOOL closed = CloseHandle(in);
+  DWORD closeError = closed ? ERROR_SUCCESS : GetLastError();
   wprintf(L"\n");
   while (n && (buf[n - 1] == L'\r' || buf[n - 1] == L'\n')) --n;
-  if (ok) out.assign(buf.data(), n);
-  return ok && n > 0;
+  bool valid = true;
+  if (!ok) {
+    wprintf(L"Could not read the password (error %lu).\n", readError);
+    valid = false;
+  }
+  if (!restored) {
+    wprintf(L"Could not restore console input mode (error %lu); password input cancelled.\n", restoreError);
+    valid = false;
+  }
+  if (!closed) {
+    wprintf(L"Could not close the console input handle (error %lu); password input cancelled.\n", closeError);
+    valid = false;
+  }
+  if (!valid) return false;
+  if (n == 0) {
+    wprintf(L"No password entered.\n");
+    return false;
+  }
+  out.assign(buf.data(), n);
+  return true;
 }
 
 bool LoadModels(const Config& cfg, Models& m) {
@@ -91,7 +125,7 @@ int CmdEnroll(int argc, wchar_t** argv, bool passwordOnly) {
   std::wstring user = UserArg(argc, argv);
   wprintf(L"Account: %ls\nWindows password (not shown): ", user.c_str());
   SecureWString pw;
-  if (!ReadPassword(pw)) { wprintf(L"No password entered.\n"); return 1; }
+  if (!ReadPassword(pw)) return 1;
   std::wstring err;
   if (passwordOnly) {
     if (!admin::UpdatePassword(user, pw, err)) { wprintf(L"Failed: %ls\n", err.c_str()); return 1; }

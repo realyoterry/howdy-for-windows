@@ -23,9 +23,10 @@ const CREDENTIAL_PROVIDER_FIELD_DESCRIPTOR kFields[FID_COUNT] = {
 
 bool RegistryDisabled() {
   DWORD v = 0, n = sizeof v;
-  return RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\HowdyForWindows", L"Disabled", RRF_RT_REG_DWORD, nullptr, &v, &n) ==
-             ERROR_SUCCESS &&
-         v != 0;
+  LSTATUS status = RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\HowdyForWindows", L"Disabled", RRF_RT_REG_DWORD,
+                                nullptr, &v, &n);
+  if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) return false;
+  return status != ERROR_SUCCESS || v != 0;
 }
 
 }  // namespace
@@ -52,15 +53,33 @@ HRESULT HowdyProvider::QueryInterface(REFIID riid, void** ppv) {
 // the normal PIN / password tiles.
 HRESULT HowdyProvider::SetUsageScenario(CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus, DWORD) {
   try {
-    if (cpus != CPUS_LOGON && cpus != CPUS_UNLOCK_WORKSTATION) return E_NOTIMPL;
-    if (GetSystemMetrics(SM_CLEANBOOT) != 0) return E_NOTIMPL;  // Safe Mode
-    if (RegistryDisabled()) return E_NOTIMPL;
-    howdy::Config cfg = howdy::Config::load(howdy::win::ConfigPath());
-    if ((cpus == CPUS_UNLOCK_WORKSTATION && !cfg.unlock_enabled) || (cpus == CPUS_LOGON && !cfg.logon_enabled))
+    auto discardCredential = [this] {
+      if (cred_) {
+        cred_->Invalidate();
+        cred_->Release();
+        cred_ = nullptr;
+      }
+      cpus_ = CPUS_INVALID;
+      autoLogon_ = false;
+    };
+    if (cpus_ != cpus) discardCredential();
+    if (cpus != CPUS_LOGON && cpus != CPUS_UNLOCK_WORKSTATION) {
+      discardCredential();
       return E_NOTIMPL;
+    }
+    if (GetSystemMetrics(SM_CLEANBOOT) != 0 || RegistryDisabled()) {
+      discardCredential();
+      return E_NOTIMPL;
+    }
+    howdy::Config cfg = howdy::Config::load(howdy::win::ConfigPath());
+    if ((cpus == CPUS_UNLOCK_WORKSTATION && !cfg.unlock_enabled) || (cpus == CPUS_LOGON && !cfg.logon_enabled)) {
+      discardCredential();
+      return E_NOTIMPL;
+    }
     if (!WaitNamedPipeW(howdy::proto::kAuthPipeName, NMPWAIT_NOWAIT) && GetLastError() == ERROR_FILE_NOT_FOUND) {
       howdy::log::init("provider");
       HLOG_WARN("service pipe not found; not offering face unlock");
+      discardCredential();
       return E_NOTIMPL;  // service not running
     }
     howdy::log::init("provider");
@@ -68,6 +87,13 @@ HRESULT HowdyProvider::SetUsageScenario(CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus,
     if (!cred_) cred_ = new (std::nothrow) HowdyCredential(this, cpus);
     return cred_ ? S_OK : E_OUTOFMEMORY;
   } catch (...) {
+    if (cred_) {
+      cred_->Invalidate();
+      cred_->Release();
+      cred_ = nullptr;
+    }
+    cpus_ = CPUS_INVALID;
+    autoLogon_ = false;
     return E_NOTIMPL;
   }
 }

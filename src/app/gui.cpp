@@ -170,7 +170,7 @@ struct App {
   HFONT font = nullptr, bold = nullptr;
   std::unique_ptr<Worker> worker;
   Snapshot snap;
-  float threshold = 0.45f;
+  float threshold = 0.60f;
 } g;
 
 int S(int v) { return MulDiv(v, g.dpi, 96); }
@@ -222,7 +222,7 @@ void LoadSettingsIntoControls() {
   g.threshold = cfg.threshold;
   int sel = cfg.liveness_mode == "off" ? 0 : cfg.liveness_mode == "motion" ? 1 : cfg.liveness_mode == "model" ? 2 : 3;
   SendMessageW(C(IDC_MODE), CB_SETCURSEL, sel, 0);
-  SendMessageW(C(IDC_STRICT), TBM_SETPOS, TRUE, LPARAM(std::lround((cfg.threshold - 0.30f) / 0.02f)));
+  SendMessageW(C(IDC_STRICT), TBM_SETPOS, TRUE, LPARAM(std::lround((cfg.threshold - 0.60f) / 0.01f)));
   SendMessageW(C(IDC_UNLOCK), BM_SETCHECK, cfg.unlock_enabled ? BST_CHECKED : BST_UNCHECKED, 0);
   SendMessageW(C(IDC_LOGON), BM_SETCHECK, cfg.logon_enabled ? BST_CHECKED : BST_UNCHECKED, 0);
   SendMessageW(C(IDC_DML), BM_SETCHECK, cfg.use_directml ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -231,7 +231,7 @@ void LoadSettingsIntoControls() {
 void UpdateStrictLabel() {
   int pos = int(SendMessageW(C(IDC_STRICT), TBM_GETPOS, 0, 0));
   wchar_t t[64];
-  swprintf_s(t, L"%.2f", 0.30 + 0.02 * pos);
+  swprintf_s(t, L"%.2f", 0.60 + 0.01 * pos);
   SetWindowTextW(C(IDC_STRICTVAL), t);
 }
 
@@ -240,7 +240,7 @@ void SaveSettings() {
   static const char* modes[] = {"off", "motion", "model", "both"};
   int sel = int(SendMessageW(C(IDC_MODE), CB_GETCURSEL, 0, 0));
   cfg.set("liveness_mode", modes[sel < 0 ? 3 : sel]);
-  cfg.set("threshold", std::to_string(0.30 + 0.02 * SendMessageW(C(IDC_STRICT), TBM_GETPOS, 0, 0)));
+  cfg.set("threshold", std::to_string(0.60 + 0.01 * SendMessageW(C(IDC_STRICT), TBM_GETPOS, 0, 0)));
   cfg.set("unlock_enabled", SendMessageW(C(IDC_UNLOCK), BM_GETCHECK, 0, 0) == BST_CHECKED ? "1" : "0");
   cfg.set("logon_enabled", SendMessageW(C(IDC_LOGON), BM_GETCHECK, 0, 0) == BST_CHECKED ? "1" : "0");
   cfg.set("use_directml", SendMessageW(C(IDC_DML), BM_GETCHECK, 0, 0) == BST_CHECKED ? "1" : "0");
@@ -319,9 +319,9 @@ void OnEnrollDone() {
   SetStatus(L"Saving...");
   HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
   bool ok = !samples.empty() && admin::Enroll(account, pw, samples, err);
+  SetWindowTextW(C(IDC_PASSWORD), L"");
   SetCursor(old);
   if (ok) {
-    SetWindowTextW(C(IDC_PASSWORD), L"");
     SetStatus(L"Enrolled. Lock your PC (Win+L) to try it. Your PIN or password will always still work.");
   } else {
     SetStatus(L"Enrollment failed: " + (err.empty() ? std::wstring(L"no samples") : err));
@@ -358,7 +358,7 @@ void OnCommand(int id) {
       SecureWString pw = GetSecure(C(IDC_PASSWORD));
       if (pw.empty()) { SetStatus(L"Type the new Windows password first."); return; }
       bool ok = admin::UpdatePassword(GetText(C(IDC_ACCOUNT)), pw, err);
-      if (ok) SetWindowTextW(C(IDC_PASSWORD), L"");
+      SetWindowTextW(C(IDC_PASSWORD), L"");
       SetStatus(ok ? L"Password updated." : L"Failed: " + err);
       RefreshEnrolled();
       break;
@@ -402,8 +402,8 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       for (const wchar_t* t : {L"Off", L"Motion check only", L"Model only", L"Model + motion"}) SendMessageW(mode, CB_ADDSTRING, 0, LPARAM(t));
       Make(L"STATIC", L"Strictness", SS_LEFT, X, 372, 90, 18, IDC_L_STRICT);
       HWND tb = Make(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, X + 90, 366, W - 140, 28, IDC_STRICT);
-      SendMessageW(tb, TBM_SETRANGE, TRUE, MAKELPARAM(0, 20));
-      Make(L"STATIC", L"0.45", SS_RIGHT, X + W - 44, 372, 44, 18, IDC_STRICTVAL);
+      SendMessageW(tb, TBM_SETRANGE, TRUE, MAKELPARAM(0, 35));
+      Make(L"STATIC", L"0.60", SS_RIGHT, X + W - 44, 372, 44, 18, IDC_STRICTVAL);
       Make(L"BUTTON", L"Use on the lock screen", BS_AUTOCHECKBOX | WS_TABSTOP, X, 406, W, 22, IDC_UNLOCK);
       Make(L"BUTTON", L"Use on the sign-in screen", BS_AUTOCHECKBOX | WS_TABSTOP, X, 432, W, 22, IDC_LOGON);
       Make(L"BUTTON", L"Use GPU (DirectML builds only)", BS_AUTOCHECKBOX | WS_TABSTOP, X, 458, W, 22, IDC_DML);
@@ -425,7 +425,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_HSCROLL:
       if (HWND(lp) == C(IDC_STRICT)) {
         UpdateStrictLabel();
-        g.threshold = float(0.30 + 0.02 * SendMessageW(C(IDC_STRICT), TBM_GETPOS, 0, 0));
+        g.threshold = float(0.60 + 0.01 * SendMessageW(C(IDC_STRICT), TBM_GETPOS, 0, 0));
       }
       return 0;
     case WM_COMMAND:

@@ -1,0 +1,3 @@
+- [x] Automatically register the credential provider and verify its registered path.
+- [x] Harden custom installation paths and downloaded dependencies for the 0.2.0 release.
+- [ ] Validate installation and sign-in on supported physical hardware; RGB-camera face matching cannot be guaranteed safe for every computer.

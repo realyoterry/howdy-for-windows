@@ -1,6 +1,7 @@
 #include "config.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -12,7 +13,7 @@ namespace howdy {
 std::vector<Config::Field> Config::fields() const {
   Config* s = const_cast<Config*>(this);
   return {
-      {"threshold", 'f', &s->threshold, 0.10, 0.95, "cosine similarity required to accept a match (higher = stricter)"},
+      {"threshold", 'f', &s->threshold, 0.60, 0.95, "cosine similarity required to accept a match (higher = stricter)"},
       {"liveness_threshold", 'f', &s->liveness_threshold, 0.05, 0.99, "anti-spoof model 'real' probability required"},
       {"motion_min", 'f', &s->motion_min, 0.0, 0.5, "micro-movement residual required (motion liveness)"},
       {"liveness_mode", 's', &s->liveness_mode, 0, 0, "off | motion | model | both"},
@@ -57,6 +58,10 @@ bool Config::set(const std::string& key, const std::string& value, std::string* 
     double d = std::strtod(v.c_str(), &end);
     if (v.empty() || end == v.c_str() || *end != '\0') {
       if (err) *err = "not a number: " + value;
+      return false;
+    }
+    if (!std::isfinite(d)) {
+      if (err) *err = "number must be finite: " + value;
       return false;
     }
     d = std::min(std::max(d, f.lo), f.hi);  // clamp rather than reject

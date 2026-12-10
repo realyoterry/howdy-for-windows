@@ -41,9 +41,26 @@ struct Net {
 #endif
       }
       session = Ort::Session(OrtEnvInstance(), path.c_str(), so);
+      if (session.GetInputCount() != 1 || session.GetOutputCount() == 0) {
+        err = "model must have one input and at least one output";
+        session = Ort::Session{nullptr};
+        return false;
+      }
       Ort::AllocatorWithDefaultOptions alloc;
       for (size_t i = 0; i < session.GetInputCount(); ++i) inNames.emplace_back(session.GetInputNameAllocated(i, alloc).get());
       for (size_t i = 0; i < session.GetOutputCount(); ++i) outNames.emplace_back(session.GetOutputNameAllocated(i, alloc).get());
+      if (session.GetInputTypeInfo(0).GetTensorTypeAndShapeInfo().GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
+        err = "model input must contain float tensors";
+        session = Ort::Session{nullptr};
+        return false;
+      }
+      for (size_t i = 0; i < session.GetOutputCount(); ++i) {
+        if (session.GetOutputTypeInfo(i).GetTensorTypeAndShapeInfo().GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
+          err = "model outputs must contain float tensors";
+          session = Ort::Session{nullptr};
+          return false;
+        }
+      }
       for (auto& s : inNames) inPtrs.push_back(s.c_str());
       for (auto& s : outNames) outPtrs.push_back(s.c_str());
       inShape = session.GetInputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
@@ -83,8 +100,16 @@ bool Detector::load(const std::wstring& path, int detectSize, bool dml, std::str
   if (!p_->net.init(path, dml, err)) return false;
   const auto& s = p_->net.inShape;  // expected [1,3,H,W]
   if (s.size() != 4) { err = "unexpected detector input rank"; return false; }
+  if (detectSize < 32 || detectSize > 2048 || s[2] > 2048 || s[3] > 2048) {
+    err = "detector input dimensions are out of range";
+    return false;
+  }
   p_->H = s[2] > 0 ? int(s[2]) : (detectSize / 32) * 32;
   p_->W = s[3] > 0 ? int(s[3]) : (detectSize / 32) * 32;
+  if (p_->H < 32 || p_->W < 32 || p_->H % 32 || p_->W % 32) {
+    err = "detector input dimensions must be positive multiples of 32";
+    return false;
+  }
   for (int stride : {8, 16, 32})
     for (const char* k : {"cls_", "obj_", "bbox_", "kps_"})
       if (p_->net.outputIndex(std::string(k) + std::to_string(stride)) < 0) {
@@ -104,26 +129,55 @@ std::vector<Box> Detector::detect(const Image& img, float thr) const {
     toNCHW(lb, in, /*rgb=*/false);  // YuNet takes BGR 0..255
     auto outs = p_->net.run(in, {1, 3, p_->H, p_->W});
     for (int stride : {8, 16, 32}) {
-      auto get = [&](const char* k) {
-        return outs[p_->net.outputIndex(std::string(k) + std::to_string(stride))].GetTensorData<float>();
+      auto outputIndex = [&](const char* k) {
+        return p_->net.outputIndex(std::string(k) + std::to_string(stride));
       };
-      const float *cls = get("cls_"), *obj = get("obj_"), *bb = get("bbox_"), *kps = get("kps_");
+      int clsIdx = outputIndex("cls_"), objIdx = outputIndex("obj_");
+      int bbIdx = outputIndex("bbox_"), kpsIdx = outputIndex("kps_");
       int cols = p_->W / stride, rows = p_->H / stride;
+      size_t anchors = size_t(cols) * size_t(rows);
+      if (clsIdx < 0 || objIdx < 0 || bbIdx < 0 || kpsIdx < 0 ||
+          size_t(std::max({clsIdx, objIdx, bbIdx, kpsIdx})) >= outs.size() ||
+          outs[clsIdx].GetTensorTypeAndShapeInfo().GetElementCount() < anchors ||
+          outs[objIdx].GetTensorTypeAndShapeInfo().GetElementCount() < anchors ||
+          outs[bbIdx].GetTensorTypeAndShapeInfo().GetElementCount() < anchors * 4 ||
+          outs[kpsIdx].GetTensorTypeAndShapeInfo().GetElementCount() < anchors * 10) {
+        HLOG_ERROR("detector: model output dimensions are invalid");
+        return {};
+      }
+      const float *cls = outs[clsIdx].GetTensorData<float>(), *obj = outs[objIdx].GetTensorData<float>();
+      const float *bb = outs[bbIdx].GetTensorData<float>(), *kps = outs[kpsIdx].GetTensorData<float>();
       for (int r = 0; r < rows; ++r)
         for (int c = 0; c < cols; ++c) {
           int idx = r * cols + c;
+          if (!std::isfinite(cls[idx]) || !std::isfinite(obj[idx])) continue;
           float score = std::sqrt(Clamp01(cls[idx]) * Clamp01(obj[idx]));
           if (score < thr) continue;
+          if (!std::isfinite(bb[idx * 4]) || !std::isfinite(bb[idx * 4 + 1]) ||
+              !std::isfinite(bb[idx * 4 + 2]) || !std::isfinite(bb[idx * 4 + 3])) continue;
           float cx = (c + bb[idx * 4 + 0]) * stride, cy = (r + bb[idx * 4 + 1]) * stride;
           float w = std::exp(bb[idx * 4 + 2]) * stride, h = std::exp(bb[idx * 4 + 3]) * stride;
+          if (!std::isfinite(w) || !std::isfinite(h)) continue;
           Box b;
           b.score = score;
           b.x1 = (cx - w / 2) / scale; b.y1 = (cy - h / 2) / scale;
           b.x2 = (cx + w / 2) / scale; b.y2 = (cy + h / 2) / scale;
+          float maxX = float(img.w) * 4.f, maxY = float(img.h) * 4.f;
+          bool valid = std::isfinite(b.x1) && std::isfinite(b.y1) && std::isfinite(b.x2) && std::isfinite(b.y2) &&
+                       std::isfinite(b.w()) && std::isfinite(b.h()) && std::fabs(b.x1) <= maxX &&
+                       std::fabs(b.x2) <= maxX && std::fabs(b.y1) <= maxY && std::fabs(b.y2) <= maxY;
           for (int n = 0; n < 5; ++n) {
-            b.lm[2 * n] = (kps[idx * 10 + 2 * n] + c) * stride / scale;
-            b.lm[2 * n + 1] = (kps[idx * 10 + 2 * n + 1] + r) * stride / scale;
+            float x = kps[idx * 10 + 2 * n], y = kps[idx * 10 + 2 * n + 1];
+            if (!std::isfinite(x) || !std::isfinite(y)) { valid = false; break; }
+            b.lm[2 * n] = (x + c) * stride / scale;
+            b.lm[2 * n + 1] = (y + r) * stride / scale;
+            if (!std::isfinite(b.lm[2 * n]) || !std::isfinite(b.lm[2 * n + 1]) ||
+                std::fabs(b.lm[2 * n]) > maxX || std::fabs(b.lm[2 * n + 1]) > maxY) {
+              valid = false;
+              break;
+            }
           }
+          if (!valid || b.w() <= 0.f || b.h() <= 0.f) continue;
           boxes.push_back(b);
         }
     }
@@ -144,14 +198,19 @@ bool Embedder::load(const std::wstring& path, bool dml, std::string& err) { retu
 bool Embedder::embed(const Image& img, const Box& face, std::vector<float>& out) const {
   if (img.empty() || !loaded()) return false;
   try {
+    float maxCoord = float(std::max(img.w, img.h)) * 4.f;
+    for (float v : face.lm) if (!std::isfinite(v) || std::fabs(v) > maxCoord) return false;
     Similarity sim = estimateSimilarity(face.lm, kAlignTemplate);
     Image aligned = warpSimilarity(img, sim, 112, 112);
     std::vector<float> in;
     toNCHW(aligned, in, /*rgb=*/true);  // SFace takes RGB 0..255, no mean/std
     auto outs = p_->net.run(in, {1, 3, 112, 112});
+    if (outs.empty()) return false;
     size_t n = outs[0].GetTensorTypeAndShapeInfo().GetElementCount();
+    if (n == 0 || n > 1024) return false;
     const float* d = outs[0].GetTensorData<float>();
     out.assign(d, d + n);
+    for (float v : out) if (!std::isfinite(v)) { out.clear(); return false; }
     l2normalize(out);
     return true;
   } catch (const Ort::Exception& e) {
@@ -173,6 +232,7 @@ bool Liveness::realScore(const Image& img, const Box& face, float& real) const {
     // Silent-Face-Anti-Spoofing crop: face box expanded by `scale` around its centre, kept in-frame.
     const float kScale = 2.7f;  // MiniFASNetV2
     float bw = face.w(), bh = face.h();
+    if (!std::isfinite(bw) || !std::isfinite(bh) || bw <= 0.f || bh <= 0.f) return false;
     float s = std::min({(img.h - 1.f) / bh, (img.w - 1.f) / bw, kScale});
     float nw = bw * s, nh = bh * s;
     float cx = face.x1 + bw / 2, cy = face.y1 + bh / 2;
@@ -185,12 +245,17 @@ bool Liveness::realScore(const Image& img, const Box& face, float& real) const {
     std::vector<float> in;
     toNCHW(crop, in, /*rgb=*/false);  // BGR 0..255 as in the reference implementation
     auto outs = p_->net.run(in, {1, 3, 80, 80});
+    if (outs.empty()) return false;
     size_t n = outs[0].GetTensorTypeAndShapeInfo().GetElementCount();
     if (n < 2) return false;
     std::vector<float> p(outs[0].GetTensorData<float>(), outs[0].GetTensorData<float>() + n);
     float sum = 0;
     bool probs = true;
-    for (float v : p) { sum += v; if (v < 0.f || v > 1.f) probs = false; }
+    for (float v : p) {
+      if (!std::isfinite(v)) return false;
+      sum += v;
+      if (v < 0.f || v > 1.f) probs = false;
+    }
     if (!(probs && std::fabs(sum - 1.f) < 1e-3f)) softmax(p.data(), int(p.size()));  // model may already end in softmax
     real = p[1];  // class 1 = real face
     return true;

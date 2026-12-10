@@ -95,6 +95,21 @@ bool ReadMessage(HANDLE pipe, proto::Message& out, DWORD timeoutMs, HANDLE stop)
   return len == 0 || Transfer(pipe, true, out.payload.data(), len, timeoutMs, stop);
 }
 
+bool Acknowledge(HANDLE pipe, DWORD timeoutMs) {
+  SecureBytes empty;
+  return WriteMessage(pipe, proto::Type::Acknowledgement, empty, timeoutMs);
+}
+
+bool WaitForAcknowledgement(HANDLE pipe, DWORD timeoutMs, HANDLE stop) {
+  proto::Message ack;
+  return ReadMessage(pipe, ack, timeoutMs, stop) && ack.type == proto::Type::Acknowledgement && ack.payload.empty();
+}
+
+bool WriteMessageAndWaitForAcknowledgement(HANDLE pipe, proto::Type type, const SecureBytes& payload,
+                                           DWORD timeoutMs, HANDLE stop) {
+  return WriteMessage(pipe, type, payload, timeoutMs) && WaitForAcknowledgement(pipe, timeoutMs, stop);
+}
+
 bool PeerGone(HANDLE pipe) {
   DWORD avail = 0;
   return !PeekNamedPipe(pipe, nullptr, 0, nullptr, &avail, nullptr);

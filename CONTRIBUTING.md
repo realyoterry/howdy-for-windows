@@ -48,7 +48,7 @@ Debugging tips:
 ## 5. Releasing (maintainers)
 
 1. Keep the SHA-256 values in `models/models.json` aligned with reviewed upstream model files and licenses. The release CI and installer run `scripts\fetch-models.ps1 -RequirePinned`.
-2. Update `CHANGELOG.md` and `HOWDY_VERSION`, commit, `git tag -a vX.Y.Z -m "..."`, `git push origin main vX.Y.Z`.
+2. Update `CHANGELOG.md` and `src/common/version.h` (`HOWDY_VERSION` and `HOWDY_VERSION_W`), commit, `git tag -a vX.Y.Z -m "..."`, `git push origin main vX.Y.Z`.
 3. The `build-release` workflow builds, tests, zips and attaches `howdy-for-windows-<tag>-win-x64.zip` + `.sha256` to the GitHub release.
 4. Smoke-test the ZIP in a fresh VM before announcing.
 

@@ -49,6 +49,10 @@ unsigned __stdcall Worker(void* arg) {
         Post(s, WM_HOWDY_FAIL, WPARAM(WaitForSingleObject(s->stop, 0) == WAIT_OBJECT_0 ? proto::Status::Cancelled : proto::Status::TimedOut));
         break;
       }
+      if (!pipe::Acknowledge(h)) {
+        Post(s, WM_HOWDY_FAIL, WPARAM(proto::Status::InternalError));
+        break;
+      }
       proto::Reader r(m.payload.data(), m.payload.size());
       if (m.type == proto::Type::AuthStatus) {
         Post(s, WM_HOWDY_STATUS, WPARAM(r.u32()));
@@ -92,17 +96,23 @@ HBITMAP MakeTileBitmap(int n) {
   RECT rc{0, 0, n, n};
   FillRect(dc, &rc, bg);
   DeleteObject(bg);
-  HPEN pen = CreatePen(PS_SOLID, n / 14, RGB(255, 255, 255));
+  HPEN pen = CreatePen(PS_SOLID, n / 20, RGB(255, 255, 255));
   HGDIOBJ oldPen = SelectObject(dc, pen);
   HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-  Ellipse(dc, n * 22 / 100, n * 16 / 100, n * 78 / 100, n * 84 / 100);                // face outline
-  int ey = n * 42 / 100, er = n * 4 / 100;
+  Ellipse(dc, n * 20 / 100, n * 16 / 100, n * 80 / 100, n * 84 / 100);
+  int ey = n * 42 / 100, er = n * 3 / 100;
   HBRUSH white = CreateSolidBrush(RGB(255, 255, 255));
-  SelectObject(dc, white);
-  Ellipse(dc, n * 38 / 100 - er, ey - er, n * 38 / 100 + er, ey + er);                // eyes
-  Ellipse(dc, n * 62 / 100 - er, ey - er, n * 62 / 100 + er, ey + er);
-  int l = n * 36 / 100, r = n * 64 / 100, t = n * 44 / 100, b = n * 70 / 100, mid = (t + b) / 2;
-  Arc(dc, l, t, r, b, l, mid, r, mid);                                               // smile (lower half)
+  HGDIOBJ oldWhite = SelectObject(dc, white);
+  Ellipse(dc, n * 40 / 100 - er, ey - er, n * 40 / 100 + er, ey + er);
+  Ellipse(dc, n * 60 / 100 - er, ey - er, n * 60 / 100 + er, ey + er);
+  SelectObject(dc, oldWhite);
+  POINT smile[] = {
+      {n * 39 / 100, n * 55 / 100},
+      {n * 43 / 100, n * 65 / 100},
+      {n * 57 / 100, n * 65 / 100},
+      {n * 61 / 100, n * 55 / 100},
+  };
+  PolyBezier(dc, smile, ARRAYSIZE(smile));
   SelectObject(dc, oldBrush);
   SelectObject(dc, oldPen);
   DeleteObject(white);
@@ -297,6 +307,15 @@ void HowdyCredential::StopAuth() {
   if (worker_) { CloseHandle(worker_); worker_ = nullptr; }
 }
 
+void HowdyCredential::Invalidate() {
+  StopAuth();
+  ready_ = false;
+  attempted_ = false;
+  password_.wipe();
+  domain_.clear();
+  user_.clear();
+}
+
 HRESULT HowdyCredential::Advise(ICredentialProviderCredentialEvents* e) {
   if (events_) events_->Release();
   events_ = e;
@@ -313,7 +332,13 @@ HRESULT HowdyCredential::SetSelected(BOOL* pbAutoLogon) {
   if (!ready_ && !running_ && !attempted_) StartAuth();
   return S_OK;
 }
-HRESULT HowdyCredential::SetDeselected() { return S_OK; }
+HRESULT HowdyCredential::SetDeselected() {
+  if (running_) {
+    StopAuth();
+    attempted_ = false;
+  }
+  return S_OK;
+}
 
 HRESULT HowdyCredential::GetFieldState(DWORD id, CREDENTIAL_PROVIDER_FIELD_STATE* s, CREDENTIAL_PROVIDER_FIELD_INTERACTIVE_STATE* is) {
   if (id >= FID_COUNT) return E_INVALIDARG;

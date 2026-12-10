@@ -20,6 +20,10 @@ bool WaitForClient(HANDLE pipe, HANDLE stop);
 // ---- shared ----
 bool WriteMessage(HANDLE pipe, proto::Type type, const SecureBytes& payload, DWORD timeoutMs = 3000);
 bool ReadMessage(HANDLE pipe, proto::Message& out, DWORD timeoutMs, HANDLE stop = nullptr);
+bool Acknowledge(HANDLE pipe, DWORD timeoutMs = 1000);
+bool WaitForAcknowledgement(HANDLE pipe, DWORD timeoutMs, HANDLE stop = nullptr);
+bool WriteMessageAndWaitForAcknowledgement(HANDLE pipe, proto::Type type, const SecureBytes& payload,
+                                          DWORD timeoutMs, HANDLE stop = nullptr);
 bool PeerGone(HANDLE pipe);  // true once the other side closed
 
 // ---- client side ----

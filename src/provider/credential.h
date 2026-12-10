@@ -62,6 +62,7 @@ class HowdyCredential : public ICredentialProviderCredential {
   // Called by the provider (UI thread)
   void StartAuth();
   void StopAuth();
+  void Invalidate();
 
  private:
   ~HowdyCredential();

@@ -4,7 +4,8 @@
 
 | Version | Supported |
 |---|---|
-| 0.1.x (alpha) | ✅ security fixes |
+| 0.2.x (alpha) | ✅ security fixes |
+| 0.1.x (alpha) | ❌ |
 | anything older / unreleased branches | ❌ |
 
 This project is **alpha** software that has not had an external security review. Do not rely on it to protect
@@ -52,8 +53,11 @@ An RGB webcam has no depth or infrared texture. Consequently:
   texture/moire classifier) catches many cheap attempts but is **not** a certified presentation-attack-detection system.
 * The landmark **micro-movement** check is a speed bump only: video replays and sensor noise can satisfy it.
 * Attackers can obtain your face from social media. Treat a successful face match as *convenience*, not proof of identity.
-* Mitigations in the product: `liveness_mode=both` by default, minimum face size, consecutive-frame agreement, strict-by-default
-  threshold, cool-down after repeated failures, sign-in-screen support **off** by default.
+* Mitigations in the product: face unlock is **off by default** on both the lock screen and sign-in screen; enabling it is
+  an explicit opt-in. When enabled with the default settings, `liveness_mode=both`, minimum face size, consecutive-frame
+  agreement, a strict threshold, and a cool-down after repeated failures provide additional friction, not strong authentication.
+  Upgrades preserve existing settings, so check both `unlock_enabled` and `liveness_mode` on installations created by earlier
+  versions (`off` remains possible).
 * Mitigations you should apply: **BitLocker** (TPM + PIN), strong account password, keep `logon_enabled=0`, raise `threshold`
   on shared/public spaces, or don't use the feature on sensitive devices.
 

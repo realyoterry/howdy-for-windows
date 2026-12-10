@@ -2,6 +2,9 @@
 
 #include <windows.h>
 
+#include <cmath>
+#include <stdexcept>
+
 #include "pipe.h"
 #include "protocol.h"
 
@@ -11,7 +14,7 @@ using proto::Type;
 
 namespace {
 
-bool Call(Type t, const proto::Writer& w, proto::Message& resp, std::wstring& err) {
+bool Call(Type t, Type expected, const proto::Writer& w, proto::Message& resp, std::wstring& err) {
   // requireSystemServer: never hand a password to a process that merely squatted the pipe name.
   HANDLE h = pipe::Connect(proto::kAdminPipeName, 2000, /*requireSystemServer=*/true);
   if (h == INVALID_HANDLE_VALUE) {
@@ -19,6 +22,7 @@ bool Call(Type t, const proto::Writer& w, proto::Message& resp, std::wstring& er
     return false;
   }
   bool ok = pipe::WriteMessage(h, t, w.buf, 5000) && pipe::ReadMessage(h, resp, 20000);
+  if (ok) ok = pipe::Acknowledge(h, 1000);
   CloseHandle(h);
   if (!ok) { err = L"The service did not answer."; return false; }
   if (resp.type == Type::Error) {
@@ -28,20 +32,34 @@ bool Call(Type t, const proto::Writer& w, proto::Message& resp, std::wstring& er
     } catch (...) { err = L"Request failed."; }
     return false;
   }
+  if (resp.type != expected) {
+    err = L"The service returned an unexpected response.";
+    return false;
+  }
   return true;
 }
 
 bool CallOk(Type t, const proto::Writer& w, std::wstring& err) {
   proto::Message m;
-  return Call(t, w, m, err);
+  if (!Call(t, Type::Ok, w, m, err)) return false;
+  if (!m.payload.empty()) {
+    err = L"The service returned an invalid success response.";
+    return false;
+  }
+  return true;
 }
 
 }  // namespace
 
 bool Ping(std::wstring& version, std::wstring& err) {
   proto::Message m;
-  if (!Call(Type::Ping, proto::Writer{}, m, err)) return false;
-  try { proto::Reader r(m.payload.data(), m.payload.size()); version = r.wstr(); } catch (...) { return false; }
+  if (!Call(Type::Ping, Type::Pong, proto::Writer{}, m, err)) return false;
+  try {
+    proto::Reader r(m.payload.data(), m.payload.size());
+    version = r.wstr();
+    if (version.empty() || r.remaining() != 0) throw std::runtime_error("invalid version response");
+  }
+  catch (...) { err = L"The service returned an invalid version response."; return false; }
   return true;
 }
 
@@ -79,12 +97,13 @@ bool Probe(const std::vector<float>& e, float& score, std::wstring& who, std::ws
   w.u32(uint32_t(e.size()));
   for (float f : e) w.f32(f);
   proto::Message m;
-  if (!Call(Type::MatchProbe, w, m, err)) return false;
+  if (!Call(Type::MatchProbe, Type::MatchResult, w, m, err)) return false;
   try {
     proto::Reader r(m.payload.data(), m.payload.size());
     score = r.f32();
     who = r.wstr();
-  } catch (...) { return false; }
+    if (!std::isfinite(score) || r.remaining() != 0) throw std::runtime_error("invalid match response");
+  } catch (...) { err = L"The service returned an invalid match response."; return false; }
   return true;
 }
 
@@ -96,19 +115,28 @@ bool Remove(const std::wstring& account, std::wstring& err) {
 
 bool List(std::vector<UserInfo>& out, std::wstring& err) {
   proto::Message m;
-  if (!Call(Type::ListUsers, proto::Writer{}, m, err)) return false;
+  if (!Call(Type::ListUsers, Type::UserList, proto::Writer{}, m, err)) return false;
+  out.clear();
   try {
     proto::Reader r(m.payload.data(), m.payload.size());
     uint32_t n = r.u32();
-    out.clear();
-    for (uint32_t i = 0; i < n && i < 256; ++i) {
+    if (n > 256) {
+      err = L"The service returned too many enrolled accounts.";
+      return false;
+    }
+    for (uint32_t i = 0; i < n; ++i) {
       UserInfo u;
       u.name = r.wstr();
       u.templates = r.u32();
       u.stale = r.u8() != 0;
       out.push_back(std::move(u));
     }
-  } catch (...) { return false; }
+    if (r.remaining() != 0) {
+      out.clear();
+      err = L"The service returned an invalid account list.";
+      return false;
+    }
+  } catch (...) { out.clear(); err = L"The service returned an invalid account list."; return false; }
   return true;
 }
 

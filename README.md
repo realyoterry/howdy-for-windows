@@ -10,7 +10,8 @@ Foundation for the camera, DPAPI for secrets.
 
 * **Lock-screen tile** ("Looking for you...") that signs you in automatically on a match; PIN / password tiles are never removed.
 * **Fast:** YuNet face detection + SFace embeddings (MobileFaceNet-class) via ONNX Runtime; CPU by default,
-  optional DirectML build. Models are pre-loaded when the PC locks, so a scan typically needs only a few frames.
+  optional DirectML build. When lock-screen face unlock is enabled, models are warmed at lock time (camera stays closed),
+  so a scan typically needs only a few frames.
 * **Passive anti-spoofing** (configurable): MiniFASNet model and/or a landmark micro-movement check. Off / motion / model / both.
 * **Idle by default:** the camera opens only while a scan is requested **and** the session is locked or at sign-in.
 * **Fail-safe:** covered / unplugged / dark camera, crashed service, missing models, Safe Mode, or a rejected password
@@ -44,7 +45,7 @@ flowchart LR
 Unlock sequence:
 
 ```
-Win+L ──► service gets WTS_SESSION_LOCK ──► pre-loads models (camera stays closed)
+Win+L ──► service gets WTS_SESSION_LOCK ──► if lock-screen scans are enabled, warms models (camera stays closed)
 LogonUI loads provider ──► provider connects to \\.\pipe\HowdyForWindows.Auth  (service verifies: SYSTEM + LogonUI.exe)
 service: session really locked? ──► open camera ──► per frame: brightness · detect · size · liveness · embed · cosine match
 match for N consecutive frames + liveness ok ──► service sends domain/user/password (SYSTEM-only pipe) ──► buffers zeroed
@@ -87,6 +88,9 @@ cmake --build build --config Release --parallel
 ctest --test-dir build -C Release --output-on-failure
 ```
 
+`fetch-ort.ps1` stages downloads before replacing the package; any previous destination is preserved in a sibling
+`.previous.<random-id>` directory.
+
 Outputs land in `build\bin\` (`howdy_provider.dll`, `howdy_service.exe`, `howdy_app.exe`, `onnxruntime*.dll`).
 DirectML (experimental): `.\scripts\fetch-ort.ps1 -DirectML` and configure with `-DHOWDY_DIRECTML=ON`, then set `use_directml=1`.
 For VM testing without a camera passthrough see [CONTRIBUTING.md](CONTRIBUTING.md) (`-DHOWDY_ENABLE_TEST_SOURCES=ON`, never ship that build).
@@ -104,14 +108,16 @@ For VM testing without a camera passthrough see [CONTRIBUTING.md](CONTRIBUTING.m
 The script copies files to `C:\Program Files\HowdyForWindows`, locks down ACLs, downloads the ONNX models
 (`scripts\fetch-models.ps1`), installs and starts the service, checks that it answers, and **only then** registers the
 Credential Provider. It also places `howdy-emergency-disable.bat` in the root of your system drive.
+Custom `-InstallDir` values must remain under `Program Files`, `Program Files (x86)`, or `ProgramData`.
 
 ## Usage
 
 1. Start Menu → **Howdy for Windows** (UAC prompt; the app needs admin rights to talk to the service).
 2. Type your Windows password (it is what face unlock signs in with; it is validated with Windows before it is stored).
 3. **Enroll my face** - follow the 8 prompts (straight, left, right, up, down...). Good, even light helps a lot.
-4. **Test recognition** - the frame turns green when a probe would unlock.
-5. Press **Win+L** and look at the screen. Your PIN/password remain available below.
+4. **Test recognition** - the frame turns green when a probe would match.
+5. Face unlock is disabled by default. Only if you accept the RGB-camera spoofing risk, check **Use on the lock screen**
+   and **Save settings**; then press **Win+L** to try it. Your PIN/password remain available.
 
 CLI (elevated terminal):
 
@@ -127,7 +133,7 @@ pauses itself after one rejected attempt.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `threshold` | `0.45` | Cosine similarity needed (higher = stricter). Tune with *Test recognition*. |
+| `threshold` | `0.60` | Minimum cosine similarity needed (higher = stricter). Tune with *Test recognition*. |
 | `liveness_mode` | `both` | `off` · `motion` · `model` · `both` |
 | `liveness_threshold` | `0.70` | MiniFASNet "real" probability required |
 | `motion_min` | `0.004` | Landmark micro-movement required (weak heuristic) |
@@ -135,12 +141,15 @@ pauses itself after one rejected attempt.
 | `min_face_px` / `min_luma` | `90` / `28` | Minimum face width / brightness |
 | `timeout_ms` | `6000` | Give up and show the normal sign-in |
 | `max_failures` / `lockout_seconds` | `3` / `30` | Cool-down after repeated failed scans |
-| `unlock_enabled` / `logon_enabled` | `1` / `0` | Offer on the lock screen / at the sign-in screen |
+| `unlock_enabled` / `logon_enabled` | `0` / `0` | Offer on the lock screen / at the sign-in screen (both opt-in) |
 | `camera_name` | *(first)* | Substring of the camera's name |
 | `use_directml` | `0` | Try DirectML (needs the DirectML build) |
 | `model_dir` | *(install dir)\models* | Alternative model folder |
 
 Logs: `C:\ProgramData\HowdyForWindows\logs\` (no images, embeddings or passwords are ever logged).
+Upgrades preserve existing settings. If an older installation has `unlock_enabled=1`, turn it off unless you explicitly
+want to opt in to face unlock. Before opting in, also verify `liveness_mode=both`; older settings (including `off`) are
+preserved. These checks reduce risk but do not make RGB face recognition strong authentication.
 
 ## Fail-safe behaviour
 
@@ -188,8 +197,13 @@ These are the places most likely to need real-hardware debugging - please report
 ## Uninstall
 
 ```powershell
-.\scripts\uninstall.ps1            # removes provider, service, files and stored templates/passwords
+.\scripts\uninstall.ps1            # removes provider, service, registry entries, files, models and user data
 ```
+
+Use the same `-InstallDir` used during installation if you chose a custom location. User data is deleted unless
+`-KeepData` is specified. Legacy custom installs without an ownership marker require `-AllowUnmarkedInstallDir`.
+A restore point optionally created by the installer is retained; Windows cannot remove
+one restore point individually without also risking other restore points.
 
 ## Credits & licences
 

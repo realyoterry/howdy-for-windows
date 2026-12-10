@@ -11,6 +11,7 @@
 //   AuthSuccess        S->P  wstr domain, wstr user, wstr password
 //   AuthFailure        S->P  u32 Status
 //   CredentialRejected P->S  wstr domain, wstr user, u32 ntstatus
+//   Acknowledgement   P->S  empty payload; confirms a response was read
 // Admin pipe (SYSTEM + Administrators):
 //   EnrollSubmit   wstr account, wstr password, u32 n, n x (u32 dim, dim x f32)
 //   UpdatePassword wstr account, wstr password
@@ -44,6 +45,7 @@ enum class Type : uint16_t {
   AuthSuccess = 3,
   AuthFailure = 4,
   CredentialRejected = 5,
+  Acknowledgement = 6,
   EnrollSubmit = 100,
   MatchProbe = 101,
   RemoveUser = 102,
@@ -115,13 +117,18 @@ class Writer {
     const wchar_t* p = s.c_str();
     for (size_t i = 0; i < n; ++i) u16(uint16_t(p[i]));
   }
-  void bytes(const uint8_t* p, size_t n) { buf.insert(buf.end(), p, p + n); }
+  void bytes(const uint8_t* p, size_t n) {
+    if (n && !p) throw std::invalid_argument("null byte source");
+    if (n) buf.insert(buf.end(), p, p + n);
+  }
   SecureBytes buf;
 };
 
 class Reader {
  public:
-  Reader(const uint8_t* p, size_t n) : p_(p), n_(n) {}
+  Reader(const uint8_t* p, size_t n) : p_(p), n_(n) {
+    if (n && !p) throw std::invalid_argument("null message buffer");
+  }
   uint8_t u8() { need(1); return p_[o_++]; }
   uint16_t u16() { need(2); uint16_t v = uint16_t(p_[o_] | (p_[o_ + 1] << 8)); o_ += 2; return v; }
   uint32_t u32() {
@@ -140,11 +147,12 @@ class Reader {
     std::vector<wchar_t, ZeroAllocator<wchar_t>> tmp(n);
     for (uint32_t i = 0; i < n; ++i) tmp[i] = wchar_t(u16());
     S s;
-    s.assign(tmp.data(), n);
+    if (n) s.assign(tmp.data(), n);
     return s;
   }
   void bytes(std::vector<uint8_t>& out, size_t n) {
     need(n);
+    if (!n) { out.clear(); return; }
     out.assign(p_ + o_, p_ + o_ + n);
     o_ += n;
   }
@@ -175,12 +183,21 @@ inline SecureBytes encode(Type t, const SecureBytes& payload) {
   return std::move(w.buf);
 }
 
+inline bool validType(uint16_t t) {
+  return (t >= uint16_t(Type::AuthRequest) && t <= uint16_t(Type::Acknowledgement)) ||
+         (t >= uint16_t(Type::EnrollSubmit) && t <= uint16_t(Type::Ping)) ||
+         (t >= uint16_t(Type::Ok) && t <= uint16_t(Type::Pong));
+}
+
 // Validates a 12-byte header. Returns false for bad magic / version / oversize payload.
 inline bool parseHeader(const uint8_t* h, Type& type, uint32_t& len) {
+  if (!h) return false;
   Reader r(h, kHeaderSize);
   if (r.u32() != kMagic) return false;
   if (r.u16() != kVersion) return false;
-  type = Type(r.u16());
+  uint16_t rawType = r.u16();
+  if (!validType(rawType)) return false;
+  type = Type(rawType);
   len = r.u32();
   return len <= kMaxPayload;
 }
