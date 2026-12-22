@@ -53,7 +53,6 @@ jobs:
           Copy-Item -Force models/sface.onnx $stage/models/
           Copy-Item -Force scripts/Install.ps1 $stage/scripts/
           Copy-Item -Force scripts/Uninstall.ps1 $stage/scripts/
-          Copy-Item -Force README.md, LICENSE, SECURITY.md, CHANGELOG.md $stage/
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/WinHowdy-win-x64.zip" -Force
 
       - name: Upload build artifact
