@@ -17,7 +17,7 @@
 #define AppPublisher "WinHowdy Contributors"
 #define AppURL "https://github.com/realyoterry/howdy-for-windows"
 #define AppExeName "WinHowdyUI.exe"
-#define Clsid "{A7C8E4B2-5F19-4D3A-9C61-2B8E4F7D0A15}"
+#define Clsid "{{A7C8E4B2-5F19-4D3A-9C61-2B8E4F7D0A15}"
 
 [Setup]
 AppId={{A7C8E4B2-5F19-4D3A-9C61-2B8E4F7D0A15}
