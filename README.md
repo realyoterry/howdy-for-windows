@@ -26,13 +26,13 @@ Uses your **default Windows RGB webcam** (no IR camera required) to automaticall
   - One-click **Install / Uninstall** buttons and **Lock PC Now** test button
 - **Safe Fallback**: Standard Windows Password and PIN tiles are never modified. You can click **Cancel / Use PIN** or switch to **Sign-in options** anytime.
 
-## Quick Install (Prebuilt Release)
+## Quick Install (Single EXE Installer)
 
-1. Download **`WinHowdy-win-x64.zip`** from the [Releases](../../releases) page and extract it.
-2. Right-click **PowerShell → Run as Administrator** in the extracted folder and run:
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File .\scripts\Install.ps1
-   ```
+1. Download **`WinHowdy-Setup-x64.exe`** from the [Releases](../../releases) page.
+2. Run **`WinHowdy-Setup-x64.exe`** and approve the Administrator prompt. It automatically:
+   - Installs WinHowdy to `Program Files\WinHowdy`
+   - Registers `WinHowdyCP.dll` for Lock Screen & Sign-In Screen (after restart)
+   - Adds a Start Menu shortcut and Windows **Apps & Features** uninstall entry
 3. Launch **WinHowdy** from the Start Menu:
    - **Enroll Face**: Capture your 5-pose face profile.
    - **Sign-In Vault**: Enter your Windows password and click **Save Encrypted Password**.
@@ -57,7 +57,9 @@ powershell -ExecutionPolicy Bypass -File .\scripts\Install.ps1
 
 ## Uninstall
 
-Click **Uninstall Integration** in `WinHowdyUI.exe` → **System Setup**, or run in an Administrator PowerShell:
+Right-click **WinHowdy** in the Start Menu and click **Uninstall** (or remove **WinHowdy RGB Face Unlock** from **Settings → Apps → Installed apps**). The uninstaller removes the Credential Provider registration and asks whether to delete your enrolled face profiles and encrypted password vault.
+
+If you installed from source, you can also run in an Administrator PowerShell:
 
 ```powershell
 # Uninstall integration (keeps enrolled profiles & settings)
