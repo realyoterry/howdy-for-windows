@@ -1,0 +1,4 @@
+LIBRARY WinHowdyCP
+EXPORTS
+    DllCanUnloadNow     PRIVATE
+    DllGetClassObject   PRIVATE

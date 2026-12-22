@@ -1,0 +1,35 @@
+# Build outputs
+build/
+out/
+bin/
+obj/
+*.exe
+*.dll
+*.lib
+*.exp
+*.pdb
+*.ilk
+
+# Downloaded third-party SDKs and ONNX models (fetched via scripts/DownloadDeps.ps1)
+third_party/
+models/*.onnx
+
+# Visual Studio / IDE files
+.vs/
+.vscode/
+*.user
+*.suo
+*.sln
+*.vcxproj*
+
+# Runtime / local user data (never commit credentials, profiles, or logs)
+*.log
+*.dat
+config.json
+profiles.json
+vault.dat
+
+# OS artifacts
+Thumbs.db
+Desktop.ini
+.DS_Store
